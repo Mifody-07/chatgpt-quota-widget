@@ -40,6 +40,7 @@ internal sealed class Program
     string? error;
     Rect previous = Rect.Empty;
     IntPtr owner;
+    long keepVisibleUntil;
     readonly Desktops desktops = new();
 
     [STAThread]
@@ -88,9 +89,14 @@ internal sealed class Program
         button.Click += (_, _) => Expose();
         content.Children.Add(button);
         slot.Content = content;
-        slot.Closed += (_, _) => { timer.Stop(); stop.Cancel(); hideAlert.Stop(); alert.Dispose(); };
+        slot.Closed += (_, _) => { timer.Stop(); desktops.Dispose(); stop.Cancel(); hideAlert.Stop(); alert.Dispose(); };
         hideAlert.Tick += (_, _) => { alert.Visible = false; hideAlert.Stop(); };
         slot.Show();
+        desktops.Watch(slot.Dispatcher, () =>
+        {
+            keepVisibleUntil = Environment.TickCount64 + 900;
+            Tick();
+        });
         timer.Tick += (_, _) => Tick();
         timer.Start();
         Tick();
@@ -181,7 +187,11 @@ internal sealed class Program
             var bar = FindWindow("Shell_TrayWnd", null);
             var r = await Task.Run(() => FindSlot(bar));
             if (stop.IsCancellationRequested || DateTimeOffset.Now < exposeUntil) return;
-            if (r.IsEmpty) { display.Hide(); return; }
+            if (r.IsEmpty)
+            {
+                if (bar != owner || Environment.TickCount64 >= keepVisibleUntil) display.Hide();
+                return;
+            }
             var helper = new WindowInteropHelper(display);
             if (owner != bar) { helper.Owner = bar; owner = bar; }
             if (r == previous && display.IsVisible) return;
@@ -191,7 +201,7 @@ internal sealed class Program
         }
         catch (Exception ex) when (ex is ElementNotAvailableException or COMException or InvalidOperationException)
         {
-            if (!stop.IsCancellationRequested) display.Hide();
+            if (!stop.IsCancellationRequested && Environment.TickCount64 >= keepVisibleUntil) display.Hide();
         }
         finally { measuring = false; }
     }
