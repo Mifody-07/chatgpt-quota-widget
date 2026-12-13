@@ -44,15 +44,16 @@ internal sealed class Program : ApplicationContext
     readonly NotifyIcon notice = new() { Icon = System.Drawing.SystemIcons.Information, Text = "ChatGPT Quota" };
     readonly ToolStripLabel status = new("Загрузка...");
     DateTimeOffset nextRead, hideNotice, updated, lastAttemptAt;
-    int intervalSeconds = 120;
+    readonly ToolStripMenuItem intervalItem = new();
+    int intervalSeconds = Settings.Load().IntervalSeconds;
+    IntervalDialog? dialog;
     int failures;
     Quota? quota;
     bool reading;
     int clicks, menus, attachedPid;
     long lastAttempt;
     string? error;
-    static string LogPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "ChatGPTQuota", "panel.log");
+    static string LogPath => Path.Combine(Settings.Folder, "panel.log");
 
     static void Log(string text)
     {
@@ -92,11 +93,35 @@ internal sealed class Program : ApplicationContext
         state.Write(12, -1);
         state.Write(16, -1);
         menu.Items.Add(status);
-        menu.Items.Add("Обновить", null, (_, _) => Refresh());
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Обновить сейчас", null, (_, _) => Refresh());
+        intervalItem.Click += (_, _) => ChangeInterval();
+        menu.Items.Add(intervalItem);
+        menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Выход", null, (_, _) => ExitThread());
         timer.Tick += (_, _) => Tick();
         timer.Start();
         Log("start");
+    }
+
+    void ChangeInterval()
+    {
+        using var editor = new IntervalDialog(intervalSeconds);
+        dialog = editor;
+        try
+        {
+            menu.Close();
+            if (editor.ShowDialog() != DialogResult.OK) return;
+            new Settings(editor.Seconds).Save();
+            intervalSeconds = editor.Seconds;
+            Schedule();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            MessageBox.Show("Не удалось сохранить интервал.\n" + ex.Message, "ChatGPT Quota",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally { dialog = null; }
     }
 
     static void Connect(int pid)
@@ -127,6 +152,8 @@ internal sealed class Program : ApplicationContext
         if (menus != state.ReadInt32(24))
         {
             menus = state.ReadInt32(24);
+            if (dialog != null) { dialog.Activate(); return; }
+            intervalItem.Text = $"Изменить интервал опроса ({intervalSeconds} с)…";
             status.Text = error ?? (quota == null ? "Получение данных" :
                 $"Осталось {quota.Remaining:0}% · обновлено в {updated:HH:mm:ss}");
             menu.Show(Cursor.Position);
