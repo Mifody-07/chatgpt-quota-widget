@@ -29,10 +29,18 @@ struct State {
     LONG status, startY, startH, firstY, gridH, error, version, width;
 };
 struct View {
-    HANDLE file = OpenFileMappingW(FILE_MAP_WRITE, FALSE, L"Local\\QuotaPanel.v4");
+    HANDLE file = OpenFileMappingW(FILE_MAP_WRITE, FALSE, L"Local\\QuotaPanel.v5");
     State* s = file ? static_cast<State*>(MapViewOfFile(file, FILE_MAP_WRITE, 0, 0, sizeof(State))) : nullptr;
     ~View() { if (s) UnmapViewOfFile(s); if (file) CloseHandle(file); }
     bool active() const { return s && GetTickCount() - DWORD(s->alive) < 15000; }
+    void notify(LONG State::*counter) const noexcept {
+        if (!active()) return;
+        InterlockedIncrement(&(s->*counter));
+        if (HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\QuotaPanel.v5.input")) {
+            SetEvent(event);
+            CloseHandle(event);
+        }
+    }
 };
 
 static x::FrameworkElement find(x::DependencyObject const& parent, bool start, int depth = 0) {
@@ -132,10 +140,10 @@ struct Panel {
             block.Children().Append(percent);
             block.Children().Append(time);
             block.Tapped([](auto&&, x::Input::TappedRoutedEventArgs const& e) noexcept {
-                try { e.Handled(true); View v; if (v.active()) InterlockedIncrement(&v.s->click); } catch (...) {}
+                try { e.Handled(true); View{}.notify(&State::click); } catch (...) {}
             });
             block.RightTapped([](auto&&, x::Input::RightTappedRoutedEventArgs const& e) noexcept {
-                try { e.Handled(true); View v; if (v.active()) InterlockedIncrement(&v.s->menu); } catch (...) {}
+                try { e.Handled(true); View{}.notify(&State::menu); } catch (...) {}
             });
             grid.Children().Append(block);
         }

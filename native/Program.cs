@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
@@ -15,6 +16,71 @@ internal sealed class Program : ApplicationContext
     {
         const int WsExToolWindow = 0x80;
         const int WsExAppWindow = 0x40000;
+        const int WmActivateApp = 0x1c, WmCancelMode = 0x1f;
+        readonly System.Windows.Forms.Timer inactive = new() { Interval = 25 };
+        IntPtr foreground;
+        MouseButtons previousButtons;
+
+        [DllImport("user32.dll")]
+        static extern bool SetForegroundWindow(IntPtr hwnd);
+        [DllImport("user32.dll")]
+        static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")]
+        static extern short GetAsyncKeyState(int key);
+
+        public PanelMenu()
+        {
+            inactive.Tick += (_, _) =>
+            {
+                var current = GetForegroundWindow();
+                if (current == Handle) { inactive.Stop(); return; }
+                var pressed = MouseButtons & ~previousButtons;
+                previousButtons = MouseButtons;
+                if (GetAsyncKeyState((int)Keys.Escape) < 0)
+                    Close(ToolStripDropDownCloseReason.Keyboard);
+                else if (pressed != MouseButtons.None && !Bounds.Contains(Cursor.Position))
+                    Close(ToolStripDropDownCloseReason.AppClicked);
+                else if (current != foreground)
+                    Close(ToolStripDropDownCloseReason.AppFocusChange);
+            };
+            Closed += (_, _) => inactive.Stop();
+        }
+
+        public void Open(Point anchor)
+        {
+            Show(anchor, ToolStripDropDownDirection.BelowRight);
+            // A standalone drop-down has no active parent form to receive
+            // keyboard input or activation changes from other applications.
+            SetForegroundWindow(Handle);
+            foreground = GetForegroundWindow();
+            // Explorer may retain foreground ownership after a taskbar click.
+            // In that case WinForms gets neither Esc nor the outside mouse-down.
+            if (Visible && foreground != Handle)
+            {
+                previousButtons = MouseButtons;
+                inactive.Start();
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inactive.Dispose();
+            base.Dispose(disposing);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (Visible && (m.Msg == WmCancelMode || (m.Msg == WmActivateApp && m.WParam == IntPtr.Zero)))
+                Close(ToolStripDropDownCloseReason.AppFocusChange);
+            base.WndProc(ref m);
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData != Keys.Escape) return base.ProcessCmdKey(ref msg, keyData);
+            Close(ToolStripDropDownCloseReason.Keyboard);
+            return true;
+        }
 
         protected override CreateParams CreateParams
         {
@@ -30,12 +96,22 @@ internal sealed class Program : ApplicationContext
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern IntPtr FindWindow(string name, string? title);
     [DllImport("user32.dll")]
+    static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
+    [StructLayout(LayoutKind.Sequential)]
+    struct NativeRect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")]
     static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
     [DllImport("Windows.UI.Xaml.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     static extern int InitializeXamlDiagnosticsEx(string endpoint, int pid, string framework,
         string extension, Guid panelId, string data);
 
-    const string SharedName = @"Local\QuotaPanel.v4";
+    const string SharedName = @"Local\QuotaPanel.v5";
+    const string InputName = SharedName + ".input";
+    readonly EventWaitHandle input = new(false, EventResetMode.AutoReset, InputName);
+    readonly RegisteredWaitHandle inputWait;
+    bool stopping;
+    long dismissedAt;
+    Rectangle widget;
     readonly MemoryMappedFile channel = MemoryMappedFile.CreateNew(SharedName, 65536);
     readonly MemoryMappedViewAccessor state;
     readonly System.Windows.Forms.Timer timer = new() { Interval = 250 };
@@ -79,14 +155,19 @@ internal sealed class Program : ApplicationContext
             if (args is ["--exit"]) view.Write(56, -1);
             else if (args is ["--layout", var mode] && int.TryParse(mode, out var n) && n is >= 0 and <= 2)
                 view.Write(4, n);
-            else view.Write(24, view.ReadInt32(24) + 1);
+            else
+            {
+                view.Write(24, view.ReadInt32(24) + 1);
+                using var signal = EventWaitHandle.OpenExisting(InputName);
+                signal.Set();
+            }
             return;
         }
         if (args is ["--exit"]) return;
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         if (!File.Exists(ExtensionPath))
         {
-            MessageBox.Show("Не найден файл QuotaPanel.Xaml4.dll.\nЗапусти QuotaPanel.exe из папки с полной сборкой.",
+            MessageBox.Show("Не найден файл QuotaPanel.Xaml5.dll.\nЗапусти QuotaPanel.exe из папки с полной сборкой.",
                 "ChatGPT Quota", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
@@ -111,6 +192,18 @@ internal sealed class Program : ApplicationContext
         menu.Items.Add(startupItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Выход", null, (_, _) => ExitThread());
+        menu.Closed += (_, e) =>
+        {
+            // RightTapped arrives on release, after Explorer may have already
+            // dismissed the menu on the corresponding button-down.
+            if (e.CloseReason is ToolStripDropDownCloseReason.AppFocusChange or ToolStripDropDownCloseReason.AppClicked
+                && widget.Contains(Cursor.Position) && Control.MouseButtons.HasFlag(MouseButtons.Right))
+                dismissedAt = Environment.TickCount64;
+        };
+        _ = menu.Handle;
+        var ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+        inputWait = ThreadPool.RegisterWaitForSingleObject(input,
+            (_, _) => ui.Post(_ => HandleInput(), null), null, Timeout.Infinite, false);
         timer.Tick += (_, _) => Tick();
         timer.Start();
         Log("start");
@@ -153,7 +246,7 @@ internal sealed class Program : ApplicationContext
         finally { dialog = null; }
     }
 
-    static string ExtensionPath => Path.Combine(AppContext.BaseDirectory, "QuotaPanel.Xaml4.dll");
+    static string ExtensionPath => Path.Combine(AppContext.BaseDirectory, "QuotaPanel.Xaml5.dll");
 
     static void Connect(int pid)
     {
@@ -178,17 +271,6 @@ internal sealed class Program : ApplicationContext
         int minutes = quota == null || quota.Reset <= now ? -1 :
             (int)Math.Ceiling((quota.Reset - now).TotalMinutes);
         state.Write(16, minutes);
-        if (clicks != state.ReadInt32(20)) { clicks = state.ReadInt32(20); Refresh(); }
-        if (menus != state.ReadInt32(24))
-        {
-            menus = state.ReadInt32(24);
-            if (dialog != null) { dialog.Activate(); return; }
-            CheckStartup(toggle: false);
-            intervalItem.Text = $"Изменить интервал опроса ({intervalSeconds} с)…";
-            status.Text = error ?? (quota == null ? "Получение данных" :
-                $"Осталось {quota.Remaining:0}% · обновлено в {updated:HH:mm:ss}");
-            menu.Show(Cursor.Position);
-        }
         if (lastAttempt == 0) { lastAttempt = Environment.TickCount64; return; }
         if (Environment.TickCount64 - lastAttempt < 1500) return;
         lastAttempt = Environment.TickCount64;
@@ -201,6 +283,46 @@ internal sealed class Program : ApplicationContext
         attachedPid = pid;
         if (restarted || state.ReadInt32(28) == 0)
             _ = Task.Run(() => Connect(pid));
+    }
+
+    Rectangle WidgetBounds()
+    {
+        var bar = FindWindow("Shell_TrayWnd", null);
+        if (bar == IntPtr.Zero || !GetWindowRect(bar, out var r) || r.Bottom <= r.Top ||
+            r.Right - r.Left >= r.Bottom - r.Top) return Rectangle.Empty;
+        // The taskbar reports the Start position and grid height in XAML units.
+        int gridHeight = state.ReadInt32(48);
+        int startBottom = state.ReadInt32(36) + state.ReadInt32(40);
+        if (gridHeight <= 0 || startBottom <= 0) return Rectangle.Empty;
+        double scale = (double)(r.Bottom - r.Top) / gridHeight;
+        return new Rectangle(r.Left, r.Top + (int)Math.Round(startBottom * scale),
+            r.Right - r.Left, (int)Math.Round(32 * scale));
+    }
+
+    void HandleInput()
+    {
+        if (stopping) return;
+        int left = state.ReadInt32(20), right = state.ReadInt32(24);
+        if (left != clicks) { clicks = left; menu.Close(); Refresh(); }
+        if (right == menus) return;
+        var count = unchecked(right - menus);
+        menus = right;
+        if ((count & 1) == 0) return;
+        if (dialog != null) { dialog.Activate(); return; }
+        if (menu.Visible) { menu.Close(); return; }
+        if (dismissedAt != 0 && Environment.TickCount64 - dismissedAt < SystemInformation.DoubleClickTime)
+        {
+            dismissedAt = 0;
+            return;
+        }
+        CheckStartup(toggle: false);
+        intervalItem.Text = $"Изменить интервал опроса ({intervalSeconds} с)…";
+        status.Text = error ?? (quota == null ? "Получение данных" :
+            $"Осталось {quota.Remaining:0}% · обновлено в {updated:HH:mm:ss}");
+        widget = WidgetBounds();
+        // A second launch can request the menu before the widget has loaded.
+        var point = widget.IsEmpty ? Cursor.Position : new Point(widget.Right + 4, widget.Top);
+        menu.Open(point);
     }
 
     void Refresh()
@@ -266,6 +388,9 @@ internal sealed class Program : ApplicationContext
     {
         if (disposing)
         {
+            stopping = true;
+            inputWait.Unregister(null);
+            input.Dispose();
             timer.Dispose();
             session?.Dispose();
             notice.Dispose();
