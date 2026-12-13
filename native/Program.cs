@@ -39,11 +39,13 @@ internal sealed class Program : ApplicationContext
     readonly MemoryMappedFile channel = MemoryMappedFile.CreateNew(SharedName, 65536);
     readonly MemoryMappedViewAccessor state;
     readonly System.Windows.Forms.Timer timer = new() { Interval = 250 };
-    readonly CancellationTokenSource stop = new();
+    CodexSession? session;
     readonly PanelMenu menu = new();
     readonly NotifyIcon notice = new() { Icon = System.Drawing.SystemIcons.Information, Text = "ChatGPT Quota" };
     readonly ToolStripLabel status = new("Загрузка...");
-    DateTimeOffset nextRead, hideNotice, updated;
+    DateTimeOffset nextRead, hideNotice, updated, lastAttemptAt;
+    int intervalSeconds = 120;
+    int failures;
     Quota? quota;
     bool reading;
     int clicks, menus, attachedPid;
@@ -90,7 +92,7 @@ internal sealed class Program : ApplicationContext
         state.Write(12, -1);
         state.Write(16, -1);
         menu.Items.Add(status);
-        menu.Items.Add("Обновить", null, (_, _) => _ = Refresh());
+        menu.Items.Add("Обновить", null, (_, _) => Refresh());
         menu.Items.Add("Выход", null, (_, _) => ExitThread());
         timer.Tick += (_, _) => Tick();
         timer.Start();
@@ -115,12 +117,13 @@ internal sealed class Program : ApplicationContext
         if (state.ReadInt32(56) == -1) { ExitThread(); return; }
         var now = DateTimeOffset.Now;
         state.Write(0, Environment.TickCount);
-        if (now >= nextRead && !reading) _ = Refresh();
+        ReadUpdates();
+        if (now >= nextRead) Refresh();
         if (notice.Visible && now >= hideNotice) notice.Visible = false;
         int minutes = quota == null || quota.Reset <= now ? -1 :
             (int)Math.Ceiling((quota.Reset - now).TotalMinutes);
         state.Write(16, minutes);
-        if (clicks != state.ReadInt32(20)) { clicks = state.ReadInt32(20); _ = Refresh(); }
+        if (clicks != state.ReadInt32(20)) { clicks = state.ReadInt32(20); Refresh(); }
         if (menus != state.ReadInt32(24))
         {
             menus = state.ReadInt32(24);
@@ -142,14 +145,41 @@ internal sealed class Program : ApplicationContext
             _ = Task.Run(() => Connect(pid));
     }
 
-    async Task Refresh()
+    void Refresh()
     {
         if (reading) return;
+        session ??= new CodexSession();
         reading = true;
-        try
+        session.Request();
+    }
+
+    void Schedule()
+    {
+        var delay = failures == 0 ? intervalSeconds :
+            Math.Min(3600, intervalSeconds * (1 << Math.Min(failures, 7)));
+        nextRead = lastAttemptAt.AddSeconds(delay);
+        if (quota != null && quota.Reset > lastAttemptAt && quota.Reset < nextRead)
+            nextRead = quota.Reset;
+    }
+
+    void ReadUpdates()
+    {
+        if (session == null) return;
+        bool finished = session.Finished;
+        while (session.TryRead(out var update) && update != null)
         {
-            var data = await Task.Run(() => Quota.ReadAsync(stop.Token));
-            if (stop.IsCancellationRequested) return;
+            if (update.IsReply)
+            {
+                reading = false;
+                lastAttemptAt = DateTimeOffset.Now;
+            }
+            if (update.Data is not Quota data)
+            {
+                error = update.Error;
+                failures++;
+                Schedule();
+                continue;
+            }
             updated = DateTimeOffset.Now;
             if (quota != null && updated >= quota.Reset && data.Reset > updated && data.Remaining > 0 && data.Allowed)
             {
@@ -160,15 +190,17 @@ internal sealed class Program : ApplicationContext
             }
             quota = data;
             error = null;
+            failures = 0;
             state.Write(12, (int)Math.Round(data.Remaining));
+            Schedule();
         }
-        catch (Exception ex) { error = ex.Message; }
-        finally
+        if (finished)
         {
-            var now = DateTimeOffset.Now;
-            nextRead = now.AddMinutes(2);
-            if (quota != null && quota.Reset > now && quota.Reset < nextRead) nextRead = quota.Reset;
+            session.Dispose();
+            session = null;
             reading = false;
+            // Recover quickly from a broken pipe, but back off on repeated failures.
+            nextRead = DateTimeOffset.Now.AddSeconds(Math.Min(300, 5 << Math.Clamp(failures - 1, 0, 6)));
         }
     }
 
@@ -177,7 +209,7 @@ internal sealed class Program : ApplicationContext
         if (disposing)
         {
             timer.Dispose();
-            stop.Cancel();
+            session?.Dispose();
             notice.Dispose();
             menu.Dispose();
             state.Write(0, Environment.TickCount - 30000);
