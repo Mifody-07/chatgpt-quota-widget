@@ -45,6 +45,9 @@ internal sealed class Program : ApplicationContext
     readonly ToolStripLabel status = new("Загрузка...");
     DateTimeOffset nextRead, hideNotice, updated, lastAttemptAt;
     readonly ToolStripMenuItem intervalItem = new();
+    readonly ToolStripMenuItem startupItem = new("Запускать вместе с Windows");
+    readonly StartupShortcut startup = new(Environment.GetFolderPath(Environment.SpecialFolder.Startup),
+        Environment.ProcessPath!);
     int intervalSeconds = Settings.Load().IntervalSeconds;
     IntervalDialog? dialog;
     int failures;
@@ -81,6 +84,12 @@ internal sealed class Program : ApplicationContext
         }
         if (args is ["--exit"]) return;
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        if (!File.Exists(ExtensionPath))
+        {
+            MessageBox.Show("Не найден файл QuotaPanel.Xaml4.dll.\nЗапусти QuotaPanel.exe из папки с полной сборкой.",
+                "ChatGPT Quota", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
         using var app = new Program(args is ["--probe"]);
         Application.Run(app);
     }
@@ -97,11 +106,31 @@ internal sealed class Program : ApplicationContext
         menu.Items.Add("Обновить сейчас", null, (_, _) => Refresh());
         intervalItem.Click += (_, _) => ChangeInterval();
         menu.Items.Add(intervalItem);
+        startupItem.Click += (_, _) => CheckStartup(toggle: true);
+        menu.Items.Add(startupItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Выход", null, (_, _) => ExitThread());
         timer.Tick += (_, _) => Tick();
         timer.Start();
         Log("start");
+    }
+
+    void CheckStartup(bool toggle)
+    {
+        try
+        {
+            if (toggle) startup.SetEnabled(!startupItem.Checked);
+            startupItem.Checked = startup.Enabled;
+            startupItem.Enabled = true;
+            startupItem.ToolTipText = "";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or COMException)
+        {
+            startupItem.Enabled = false;
+            startupItem.ToolTipText = ex.Message;
+            Log("Автозапуск: " + ex.Message);
+            if (toggle) MessageBox.Show(ex.Message, "Автозапуск", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 
     void ChangeInterval()
@@ -124,14 +153,15 @@ internal sealed class Program : ApplicationContext
         finally { dialog = null; }
     }
 
+    static string ExtensionPath => Path.Combine(AppContext.BaseDirectory, "QuotaPanel.Xaml4.dll");
+
     static void Connect(int pid)
     {
-        string library = Path.Combine(AppContext.BaseDirectory, "QuotaPanel.Xaml4.dll");
         var cls = new Guid("78093927-36c6-43e7-bc91-adf9c17143cb");
         int result = 0;
         for (int i = 1; i <= 16; i++)
         {
-            result = InitializeXamlDiagnosticsEx($"VisualDiagConnection{i}", pid, "", library, cls, "");
+            result = InitializeXamlDiagnosticsEx($"VisualDiagConnection{i}", pid, "", ExtensionPath, cls, "");
             if (result != unchecked((int)0x80070490)) break;
         }
         Log($"taskbar diagnostics: 0x{result:X8}");
@@ -153,6 +183,7 @@ internal sealed class Program : ApplicationContext
         {
             menus = state.ReadInt32(24);
             if (dialog != null) { dialog.Activate(); return; }
+            CheckStartup(toggle: false);
             intervalItem.Text = $"Изменить интервал опроса ({intervalSeconds} с)…";
             status.Text = error ?? (quota == null ? "Получение данных" :
                 $"Осталось {quota.Remaining:0}% · обновлено в {updated:HH:mm:ss}");
