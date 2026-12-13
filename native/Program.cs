@@ -104,7 +104,8 @@ internal sealed class Program : ApplicationContext
         menu.Items.Add(status);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Обновить сейчас", null, (_, _) => Refresh());
-        intervalItem.Click += (_, _) => ChangeInterval();
+        // Finish the menu command before entering the dialog's modal message loop.
+        intervalItem.Click += (_, _) => menu.BeginInvoke(ChangeInterval);
         menu.Items.Add(intervalItem);
         startupItem.Click += (_, _) => CheckStartup(toggle: true);
         menu.Items.Add(startupItem);
@@ -139,7 +140,6 @@ internal sealed class Program : ApplicationContext
         dialog = editor;
         try
         {
-            menu.Close();
             if (editor.ShowDialog() != DialogResult.OK) return;
             new Settings(editor.Seconds).Save();
             intervalSeconds = editor.Seconds;
