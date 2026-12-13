@@ -121,10 +121,11 @@ internal sealed class Program : ApplicationContext
     readonly ToolStripLabel status = new("Загрузка...");
     DateTimeOffset nextRead, hideNotice, updated, lastAttemptAt;
     readonly ToolStripMenuItem intervalItem = new();
+    readonly ToolStripMenuItem notifyItem = new("Уведомлять о сбросе лимита") { CheckOnClick = true };
     readonly ToolStripMenuItem startupItem = new("Запускать вместе с Windows");
     readonly StartupShortcut startup = new(Environment.GetFolderPath(Environment.SpecialFolder.Startup),
         Environment.ProcessPath!);
-    int intervalSeconds = Settings.Load().IntervalSeconds;
+    Settings settings = Settings.Load();
     IntervalDialog? dialog;
     int failures;
     Quota? quota;
@@ -188,6 +189,9 @@ internal sealed class Program : ApplicationContext
         // Finish the menu command before entering the dialog's modal message loop.
         intervalItem.Click += (_, _) => menu.BeginInvoke(ChangeInterval);
         menu.Items.Add(intervalItem);
+        notifyItem.Checked = settings.NotifyOnReset;
+        notifyItem.Click += (_, _) => SaveSettings(settings with { NotifyOnReset = notifyItem.Checked });
+        menu.Items.Add(notifyItem);
         startupItem.Click += (_, _) => CheckStartup(toggle: true);
         menu.Items.Add(startupItem);
         menu.Items.Add(new ToolStripSeparator());
@@ -229,21 +233,32 @@ internal sealed class Program : ApplicationContext
 
     void ChangeInterval()
     {
-        using var editor = new IntervalDialog(intervalSeconds);
+        using var editor = new IntervalDialog(settings.IntervalSeconds);
         dialog = editor;
         try
         {
             if (editor.ShowDialog() != DialogResult.OK) return;
-            new Settings(editor.Seconds).Save();
-            intervalSeconds = editor.Seconds;
-            Schedule();
+            SaveSettings(settings with { IntervalSeconds = editor.Seconds });
+        }
+        finally { dialog = null; }
+    }
+
+    void SaveSettings(Settings next)
+    {
+        try
+        {
+            next.Save();
+            bool reschedule = next.IntervalSeconds != settings.IntervalSeconds;
+            settings = next;
+            if (!settings.NotifyOnReset) notice.Visible = false;
+            if (reschedule) Schedule();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            MessageBox.Show("Не удалось сохранить интервал.\n" + ex.Message, "ChatGPT Quota",
+            notifyItem.Checked = settings.NotifyOnReset;
+            MessageBox.Show("Не удалось сохранить настройки.\n" + ex.Message, "ChatGPT Quota",
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
-        finally { dialog = null; }
     }
 
     static string ExtensionPath => Path.Combine(AppContext.BaseDirectory, "QuotaPanel.Xaml5.dll");
@@ -316,7 +331,7 @@ internal sealed class Program : ApplicationContext
             return;
         }
         CheckStartup(toggle: false);
-        intervalItem.Text = $"Изменить интервал опроса ({intervalSeconds} с)…";
+        intervalItem.Text = $"Изменить интервал опроса ({settings.IntervalSeconds} с)…";
         status.Text = error ?? (quota == null ? "Получение данных" :
             $"Осталось {quota.Remaining:0}% · обновлено в {updated:HH:mm:ss}");
         widget = WidgetBounds();
@@ -335,6 +350,7 @@ internal sealed class Program : ApplicationContext
 
     void Schedule()
     {
+        int intervalSeconds = settings.IntervalSeconds;
         var delay = failures == 0 ? intervalSeconds :
             Math.Min(3600, intervalSeconds * (1 << Math.Min(failures, 7)));
         nextRead = lastAttemptAt.AddSeconds(delay);
@@ -361,7 +377,8 @@ internal sealed class Program : ApplicationContext
                 continue;
             }
             updated = DateTimeOffset.Now;
-            if (quota != null && updated >= quota.Reset && data.Reset > updated && data.Remaining > 0 && data.Allowed)
+            if (settings.NotifyOnReset && quota != null && updated >= quota.Reset &&
+                data.Reset > updated && data.Remaining > 0 && data.Allowed)
             {
                 hideNotice = updated.AddSeconds(12);
                 notice.Visible = true;
