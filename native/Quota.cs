@@ -23,7 +23,12 @@ internal record Quota(double Remaining, DateTimeOffset Reset, bool Allowed)
         try
         {
             server.StandardInput.AutoFlush = true;
-            await server.StandardInput.WriteLineAsync("""{"id":1,"method":"initialize","params":{"clientInfo":{"name":"chatgpt_quota","version":"0.2.0"}}}""");
+            var version = typeof(Quota).Assembly.GetName().Version!.ToString(3);
+            await server.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new
+            {
+                id = 1, method = "initialize",
+                @params = new { clientInfo = new { name = "chatgpt_quota", version } }
+            }));
             await Reply(1);
             await server.StandardInput.WriteLineAsync("""{"method":"initialized","params":{}}""");
             await server.StandardInput.WriteLineAsync("""{"id":2,"method":"account/rateLimits/read"}""");

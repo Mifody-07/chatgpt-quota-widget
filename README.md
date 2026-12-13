@@ -2,7 +2,7 @@
 
 Виджет разработан для **вертикальной панели задач Windows 11**. Он показывает остаток пятичасового лимита Codex и время до сброса.
 
-**[Скачать виджет для Windows x64 (ZIP)](https://github.com/Mifody-07/chatgpt-quota-tray/releases/latest/download/ChatGPTQuota-win-x64.zip)**
+**[Скачать виджет для Windows x64 (ZIP)](https://github.com/Mifody-07/chatgpt-quota-widget/releases/latest/download/ChatGPTQuota-win-x64.zip)**
 
 Под кнопкой «Пуск» появятся две строки:
 
@@ -13,15 +13,17 @@
 
 Виджет проверяет лимит каждые 2 минуты. После подтверждения сброса он отправляет уведомление Windows.
 
-## Перед установкой
+## Требования
 
-- Для виджета нужна основная вертикальная панель задач слева. Виджет не меняет положение панели.
-- Для горизонтальной панели используй [значок в трее](https://github.com/Mifody-07/chatgpt-quota-tray/blob/main/TRAY.md).
-- Проверь, есть ли у твоего аккаунта [пятичасовой лимит Codex](https://chatgpt.com/settings/usage?tab=overview).
+- Windows 11 x64 с основной вертикальной панелью задач слева.
+- Codex CLI для Windows.
+- Аккаунт ChatGPT с [пятичасовым лимитом Codex](https://chatgpt.com/settings/usage?tab=overview).
 
 Проверенная конфигурация: Windows 11 x64, сборка 26300.9974, масштаб 200%. Среда .NET входит в архив.
 
-## Настройка Codex CLI
+## Установка
+
+### Настройка Codex CLI
 
 1. Установи [Codex CLI для Windows](https://developers.openai.com/codex/cli) по инструкции OpenAI.
 2. Открой новое окно PowerShell.
@@ -34,11 +36,9 @@
 2. Выбери вход через ChatGPT.
 3. Подтверди вход в браузере.
 
-## Установка виджета
+### Запуск виджета
 
-Если установлена версия 0.2.0, сначала [отключи старый виджет](#migration).
-
-1. Скачай [ChatGPTQuota-win-x64.zip](https://github.com/Mifody-07/chatgpt-quota-tray/releases/latest/download/ChatGPTQuota-win-x64.zip).
+1. Скачай [ChatGPTQuota-win-x64.zip](https://github.com/Mifody-07/chatgpt-quota-widget/releases/latest/download/ChatGPTQuota-win-x64.zip).
 2. Извлеки все файлы из архива в отдельную папку.
 3. Запусти `QuotaPanel.exe` из папки `ChatGPTQuota`.
 4. Убедись, что под кнопкой «Пуск» появились обе строки.
@@ -68,25 +68,6 @@
 
 Чтобы отключить автозапуск, удали ярлык из папки `shell:startup`.
 
-<a id="migration"></a>
-## Отключение версии 0.2.0
-
-1. В меню старого виджета выбери **Выход**.
-2. Открепи значок Q от панели задач.
-3. Если ты настроил автозапуск, удали ярлык `ChatGPTQuota.exe` из папки `shell:startup`.
-4. Установи новый виджет по инструкции выше.
-
-## Обновление виджета с версии 0.3.0
-
-Виджет загружает расширение `QuotaPanel.Xaml4.dll` в Проводник. После закрытия виджета Проводник сохраняет расширение в памяти до выхода из Windows.
-
-1. В меню виджета выбери **Выход**.
-2. Извлеки файлы новой версии в отдельную папку.
-3. Если автозапуск включён, укажи в свойствах ярлыка путь к новому `QuotaPanel.exe`.
-4. Выйди из учётной записи Windows.
-5. Снова войди в Windows.
-6. Если автозапуск отключён, запусти новый `QuotaPanel.exe`.
-
 ## Устранение неполадок
 
 | Признак | Действие |
@@ -101,4 +82,10 @@
 
 Журнал подключения: `%LOCALAPPDATA%\ChatGPTQuota\panel.log`.
 
-[Сборка из исходного кода](https://github.com/Mifody-07/chatgpt-quota-tray/blob/main/native/README.md) · [Все версии](https://github.com/Mifody-07/chatgpt-quota-tray/releases)
+## Сборка из исходного кода
+
+1. Установи инструменты из [инструкции по сборке](https://github.com/Mifody-07/chatgpt-quota-widget/blob/main/native/README.md).
+2. Открой PowerShell в корневой папке репозитория.
+3. Выполни `.\native\build.ps1`.
+
+Папка готового виджета: `native\publish`.
