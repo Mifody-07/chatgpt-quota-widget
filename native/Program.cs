@@ -386,7 +386,8 @@ internal sealed class Program : ApplicationContext
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        // WinForms can dispose the context before Main leaves its using scope.
+        if (disposing && !stopping)
         {
             stopping = true;
             inputWait.Unregister(null);
