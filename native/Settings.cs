@@ -5,6 +5,7 @@ using System.Text.Json;
 internal sealed record Settings(int IntervalSeconds)
 {
     public bool NotifyOnReset { get; init; } = true;
+    public bool ShowWeekly { get; init; } = true;
     public const int Default = 120, Min = 30, Max = 3600;
     public static readonly string Folder = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ChatGPTQuota");

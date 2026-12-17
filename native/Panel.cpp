@@ -6,6 +6,8 @@
 #undef GetCurrentTime
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Devices.Input.h>
+#include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
@@ -21,22 +23,24 @@ using namespace winrt;
 namespace x = Windows::UI::Xaml;
 namespace c = x::Controls;
 using Tree = x::Media::VisualTreeHelper;
-constexpr GUID panelId{0x78093927,0x36c6,0x43e7,{0xbc,0x91,0xad,0xf9,0xc1,0x71,0x43,0xcb}};
+constexpr GUID panelId{0x98ed2ea7,0x598b,0x4d2c,{0xb3,0xf4,0x27,0xa7,0x37,0x6a,0x41,0x90}};
 
 // Only fixed-size numeric values cross the boundary. Codex runs in the host.
 struct State {
     LONG alive, layout, show, percent, minutes, click, menu, ticks;
     LONG status, startY, startH, firstY, gridH, error, version, width;
+    LONG initialWeekly, weeklyPercent, weeklyMinutes;
 };
+static_assert(offsetof(State, initialWeekly) == 64);
 struct View {
-    HANDLE file = OpenFileMappingW(FILE_MAP_WRITE, FALSE, L"Local\\QuotaPanel.v5");
+    HANDLE file = OpenFileMappingW(FILE_MAP_WRITE, FALSE, L"Local\\QuotaPanel.v8");
     State* s = file ? static_cast<State*>(MapViewOfFile(file, FILE_MAP_WRITE, 0, 0, sizeof(State))) : nullptr;
     ~View() { if (s) UnmapViewOfFile(s); if (file) CloseHandle(file); }
     bool active() const { return s && GetTickCount() - DWORD(s->alive) < 15000; }
     void notify(LONG State::*counter) const noexcept {
         if (!active()) return;
         InterlockedIncrement(&(s->*counter));
-        if (HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\QuotaPanel.v5.input")) {
+        if (HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\QuotaPanel.v8.input")) {
             SetEvent(event);
             CloseHandle(event);
         }
@@ -58,19 +62,22 @@ static x::FrameworkElement find(x::DependencyObject const& parent, bool start, i
     return nullptr;
 }
 
-struct Panel {
+struct Panel : std::enable_shared_from_this<Panel> {
+    static constexpr auto activeInterval = std::chrono::milliseconds(500);
     weak_ref<c::Grid> root;
     weak_ref<x::FrameworkElement> start, first, list;
     x::Thickness oldStart{}, oldList{};
     bool localStart{}, localList{};
     int mode{};
     c::StackPanel block{nullptr};
+    bool leftDown{};
     c::TextBlock percent{nullptr}, time{nullptr};
     x::DispatcherTimer timer;
     event_token tick{};
     explicit Panel(c::Grid const& grid) : root(grid) {}
 
     void hide() {
+        leftDown = false;
         if (!block) return;
         if (auto grid = root.get()) {
             uint32_t index;
@@ -122,6 +129,16 @@ struct Panel {
         t.Foreground(x::Media::SolidColorBrush(Windows::UI::Colors::White()));
         return t;
     }
+    static hstring countdown(int minutes, bool weekly) {
+        if (minutes < 0) return L"--:--";
+        int hours = minutes / 60;
+        if (!weekly)
+            return to_hstring(hours) + (minutes % 60 < 10 ? L":0" : L":") + to_hstring(minutes % 60);
+        if (hours >= 24)
+            return to_hstring(hours / 24) + L"д " + to_hstring(hours % 24) + L"ч";
+        if (!hours) return to_hstring(minutes) + L"м";
+        return to_hstring(hours) + L"ч " + to_hstring(minutes % 60) + L"м";
+    }
     void draw(c::Grid const& grid, double top, State const& s) {
         if (!block) {
             block = c::StackPanel();
@@ -139,8 +156,46 @@ struct Panel {
             time = line();
             block.Children().Append(percent);
             block.Children().Append(time);
-            block.Tapped([](auto&&, x::Input::TappedRoutedEventArgs const& e) noexcept {
-                try { e.Handled(true); View{}.notify(&State::click); } catch (...) {}
+            // XAML may combine two mouse clicks into Tapped + DoubleTapped.
+            // Count individual mouse releases and keep gesture handling for touch.
+            using Device = Windows::Devices::Input::PointerDeviceType;
+            using Kind = Windows::UI::Input::PointerUpdateKind;
+            using Args = x::Input::PointerRoutedEventArgs;
+            auto weak = weak_from_this();
+            block.IsDoubleTapEnabled(false);
+            block.PointerPressed([weak](auto&&, Args const& e) noexcept {
+                try {
+                    auto panel = weak.lock();
+                    if (!panel || e.Pointer().PointerDeviceType() != Device::Mouse) return;
+                    if (e.GetCurrentPoint(panel->block).Properties().PointerUpdateKind() != Kind::LeftButtonPressed) return;
+                    panel->leftDown = true;
+                    e.Handled(true);
+                } catch (...) {}
+            });
+            auto cancel = [weak](auto&&, Args const& e) noexcept {
+                try {
+                    if (auto panel = weak.lock(); panel && e.Pointer().PointerDeviceType() == Device::Mouse)
+                        panel->leftDown = false;
+                } catch (...) {}
+            };
+            block.PointerExited(cancel);
+            block.PointerCanceled(cancel);
+            block.PointerReleased([weak](auto&&, Args const& e) noexcept {
+                try {
+                    auto panel = weak.lock();
+                    if (!panel || !panel->leftDown || e.Pointer().PointerDeviceType() != Device::Mouse) return;
+                    if (e.GetCurrentPoint(panel->block).Properties().PointerUpdateKind() != Kind::LeftButtonReleased) return;
+                    panel->leftDown = false;
+                    e.Handled(true);
+                    panel->toggle();
+                } catch (...) {}
+            });
+            block.Tapped([weak](auto&&, x::Input::TappedRoutedEventArgs const& e) noexcept {
+                try {
+                    e.Handled(true);
+                    if (e.PointerDeviceType() != Device::Mouse)
+                        if (auto panel = weak.lock()) panel->toggle();
+                } catch (...) {}
             });
             block.RightTapped([](auto&&, x::Input::RightTappedRoutedEventArgs const& e) noexcept {
                 try { e.Handled(true); View{}.notify(&State::menu); } catch (...) {}
@@ -149,9 +204,22 @@ struct Panel {
         }
         block.Width(grid.ActualWidth());
         block.Margin({0,top,0,0});
-        auto pct = s.percent < 0 ? hstring(L"…") : to_hstring(int(s.percent)) + L"%";
-        auto left = s.minutes < 0 ? hstring(L"--:--") : to_hstring(int(s.minutes / 60)) +
-            (s.minutes % 60 < 10 ? L":0" : L":") + to_hstring(int(s.minutes % 60));
+        render(s);
+    }
+    void toggle() {
+        View v;
+        if (!block || !v.active()) return;
+        v.notify(&State::click);
+        render(*v.s);
+    }
+    void render(State const& s) {
+        // Use the same selection for the tap and subsequent timer ticks.
+        bool weekly = ((s.initialWeekly ^ s.click) & 1) != 0;
+        int remaining = weekly ? s.weeklyPercent : s.percent;
+        auto pct = remaining < 0 ? hstring(L"…") : to_hstring(remaining) + L"%";
+        auto left = countdown(weekly ? s.weeklyMinutes : s.minutes, weekly);
+        double size = weekly && left.size() >= 7 ? 11 : 13;
+        if (time.FontSize() != size) time.FontSize(size);
         if (percent.Text() != pct) percent.Text(pct);
         if (time.Text() != left) time.Text(left);
     }
@@ -170,6 +238,7 @@ struct Panel {
                 timer.Interval(std::chrono::seconds(1));
                 return;
             }
+            if (timer.Interval() != activeInterval) timer.Interval(activeInterval);
             auto& s = *v.s;
             InterlockedIncrement(&s.ticks);
             s.gridH = LONG(grid.ActualHeight());
@@ -259,7 +328,7 @@ struct Observer : implements<Observer, IVisualTreeServiceCallback2, non_agile> {
             if (GetCurrentThreadId() != primary && grid.ActualWidth() >= grid.ActualHeight()) return S_OK;
             activeGrid = grid;
             auto panel = std::make_shared<Panel>(grid);
-            panel->timer.Interval(std::chrono::milliseconds(500));
+            panel->timer.Interval(Panel::activeInterval);
             panel->tick = panel->timer.Tick([panel](auto&&, auto&&) noexcept { panel->update(); });
             panel->timer.Start();
             if (v.s) v.s->status = 2;

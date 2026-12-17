@@ -112,7 +112,7 @@ internal sealed class Program : ApplicationContext
     static extern int InitializeXamlDiagnosticsEx(string endpoint, int pid, string framework,
         string extension, Guid panelId, string data);
 
-    const string SharedName = @"Local\QuotaPanel.v5";
+    const string SharedName = @"Local\QuotaPanel.v8";
     const string InputName = SharedName + ".input";
     readonly EventWaitHandle input = new(false, EventResetMode.AutoReset, InputName);
     readonly RegisteredWaitHandle inputWait;
@@ -175,7 +175,7 @@ internal sealed class Program : ApplicationContext
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         if (!File.Exists(ExtensionPath))
         {
-            MessageBox.Show("Не найден файл QuotaPanel.Xaml5.dll.\nЗапусти QuotaPanel.exe из папки с полной сборкой.",
+            MessageBox.Show("Не найден файл QuotaPanel.Xaml8.dll.\nЗапусти QuotaPanel.exe из папки с полной сборкой.",
                 "ChatGPT Quota", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
@@ -188,8 +188,8 @@ internal sealed class Program : ApplicationContext
         state = channel.CreateViewAccessor();
         state.Write(4, probe ? 0 : 1);
         state.Write(8, 1);
-        state.Write(12, -1);
-        state.Write(16, -1);
+        state.Write(64, settings.ShowWeekly ? 1 : 0);
+        PublishWindows(DateTimeOffset.Now);
         menu.Items.Add(status);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Обновить сейчас", null, (_, _) => Refresh());
@@ -268,11 +268,11 @@ internal sealed class Program : ApplicationContext
         }
     }
 
-    static string ExtensionPath => Path.Combine(AppContext.BaseDirectory, "QuotaPanel.Xaml5.dll");
+    static string ExtensionPath => Path.Combine(AppContext.BaseDirectory, "QuotaPanel.Xaml8.dll");
 
     static void Connect(int pid)
     {
-        var cls = new Guid("78093927-36c6-43e7-bc91-adf9c17143cb");
+        var cls = new Guid("98ed2ea7-598b-4d2c-b3f4-27a7376a4190");
         int result = 0;
         for (int i = 1; i <= 16; i++)
         {
@@ -280,6 +280,18 @@ internal sealed class Program : ApplicationContext
             if (result != unchecked((int)0x80070490)) break;
         }
         Log($"taskbar diagnostics: 0x{result:X8}");
+    }
+
+    void PublishWindows(DateTimeOffset now)
+    {
+        void WriteWindow(int offset, double? remaining, DateTimeOffset? reset)
+        {
+            state.Write(offset, remaining is double value ? (int)Math.Round(value) : -1);
+            state.Write(offset + 4, reset is DateTimeOffset at && at > now
+                ? (int)Math.Ceiling((at - now).TotalMinutes) : -1);
+        }
+        WriteWindow(12, quota?.Remaining, quota?.Reset);
+        WriteWindow(68, quota?.Weekly?.Remaining, quota?.Weekly?.Reset);
     }
 
     void Tick()
@@ -290,9 +302,7 @@ internal sealed class Program : ApplicationContext
         ReadUpdates();
         if (now >= nextRead) Refresh();
         if (notice.Visible && now >= hideNotice) notice.Visible = false;
-        int minutes = quota == null || quota.Reset <= now ? -1 :
-            (int)Math.Ceiling((quota.Reset - now).TotalMinutes);
-        state.Write(16, minutes);
+        PublishWindows(now);
         if (lastAttempt == 0) { lastAttempt = Environment.TickCount64; return; }
         if (Environment.TickCount64 - lastAttempt < 1500) return;
         lastAttempt = Environment.TickCount64;
@@ -325,7 +335,18 @@ internal sealed class Program : ApplicationContext
     {
         if (stopping) return;
         int left = state.ReadInt32(20), right = state.ReadInt32(24);
-        if (left != clicks) { clicks = left; menu.Close(); Refresh(); }
+        if (left != clicks)
+        {
+            clicks = left;
+            menu.Close();
+            // Match Explorer even when several clicks share one input signal.
+            bool weekly = ((state.ReadInt32(64) ^ left) & 1) != 0;
+            if (weekly != settings.ShowWeekly)
+            {
+                settings = settings with { ShowWeekly = weekly };
+                SaveSettings(settings);
+            }
+        }
         if (right == menus) return;
         var count = unchecked(right - menus);
         menus = right;
@@ -339,8 +360,11 @@ internal sealed class Program : ApplicationContext
         }
         CheckStartup(toggle: false);
         intervalItem.Text = $"Изменить интервал опроса ({settings.IntervalSeconds} с)…";
-        status.Text = error ?? (quota == null ? "Получение данных" :
-            $"Осталось {quota.Remaining:0}% · обновлено в {updated:HH:mm:ss}");
+        var remaining = settings.ShowWeekly ? quota?.Weekly?.Remaining : quota?.Remaining;
+        var period = settings.ShowWeekly ? "Неделя" : "5 часов";
+        status.Text = error ?? (remaining is double value
+            ? $"{period}: осталось {value:0}% · обновлено в {updated:HH:mm:ss}"
+            : quota == null ? "Получение данных" : "Нет данных о недельном лимите");
         widget = WidgetBounds();
         // A second launch can request the menu before the widget has loaded.
         var point = widget.IsEmpty ? Cursor.Position : new Point(widget.Right + 4, widget.Top);
@@ -360,9 +384,15 @@ internal sealed class Program : ApplicationContext
         int intervalSeconds = settings.IntervalSeconds;
         var delay = failures == 0 ? intervalSeconds :
             Math.Min(3600, intervalSeconds * (1 << Math.Min(failures, 7)));
+
         nextRead = lastAttemptAt.AddSeconds(delay);
+
         if (quota != null && quota.Reset > lastAttemptAt && quota.Reset < nextRead)
             nextRead = quota.Reset;
+
+        if (quota?.Weekly is { Reset: var weeklyReset } &&
+            weeklyReset > lastAttemptAt && weeklyReset < nextRead)
+            nextRead = weeklyReset;
     }
 
     void ReadUpdates()
@@ -395,7 +425,6 @@ internal sealed class Program : ApplicationContext
             quota = data;
             error = null;
             failures = 0;
-            state.Write(12, (int)Math.Round(data.Remaining));
             Schedule();
         }
         if (finished)
