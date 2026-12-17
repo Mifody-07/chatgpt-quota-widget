@@ -23,6 +23,8 @@ internal sealed class Program : ApplicationContext
 
         [DllImport("user32.dll")]
         static extern bool SetForegroundWindow(IntPtr hwnd);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
         [DllImport("user32.dll")]
         static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")]
@@ -52,6 +54,11 @@ internal sealed class Program : ApplicationContext
             // A standalone drop-down has no active parent form to receive
             // keyboard input or activation changes from other applications.
             SetForegroundWindow(Handle);
+            // Explorer can keep focus. Raise only the popup, independently of activation.
+            const uint NoSize = 1, NoMove = 2, NoActivate = 0x10, NoOwnerZOrder = 0x200;
+            if (Visible && !SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0,
+                    NoSize | NoMove | NoActivate | NoOwnerZOrder))
+                Log($"SetWindowPos: {Marshal.GetLastWin32Error()}");
             foreground = GetForegroundWindow();
             // Explorer may retain foreground ownership after a taskbar click.
             // In that case WinForms gets neither Esc nor the outside mouse-down.
